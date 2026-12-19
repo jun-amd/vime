@@ -1,0 +1,99 @@
+# vime on AMD ROCm 10.3.0 (locked base image rocm/primus:v26.11), gfx942 (MI308X).
+# Build from the repo root:  docker build -f docker/Dockerfile.rocm.10.3.0 -t vime-rocm10.3.0 .
+# torch, torchvision, torchaudio, triton, apex, flash-attn and transformer-engine come from the base image.
+#
+# Environment variables left out of ENV on purpose:
+#   NVTE_FUSED_ATTN, NVTE_FLASH_ATTN, NVTE_UNFUSED_ATTN: the base image bakes them and the launcher unsets them
+#     at run time (Megatron asserts when --attention-backend is passed beside them), which ENV cannot express.
+#   PYTORCH_ALLOC_CONF=expandable_segments:True and NVTE_USE_GROUPED_GEMM_TRITON=1: exported per run by the launcher.
+#   HIP_VISIBLE_DEVICES, ROCR_VISIBLE_DEVICES: the base image does not bake them; nothing to unset.
+#   PYTHONUNBUFFERED: test harness logging only.
+#   Ray 2.61 refuses to start a head node without an auth token: run `ray get-auth-token --generate` in the container before `ray start`.
+FROM rocm/primus:v26.11@sha256:28014c0cd15f5a481a8332fd842c2100ca4c87de69d207e743b4d31017c6dc1f
+
+ARG GPU_ARCH=gfx942
+ARG MAX_JOBS=
+ARG ROCM_SDK=/opt/venv/lib/python3.12/site-packages/_rocm_sdk_devel
+ARG VLLM_COMMIT=d8de4ae322b54e518b2de771fe28673c6e9664d9
+ARG MEGATRON_COMMIT=1dcf0dafa884ad52ffb243625717a3471643e087
+ARG TMS_COMMIT=cd68da97db5d6547a44320ef87718e630e362042
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PYTORCH_ROCM_ARCH=${GPU_ARCH}
+ENV ROCM_PATH=${ROCM_SDK}
+ENV PATH=${ROCM_SDK}/bin:${ROCM_SDK}/llvm/bin:${PATH}
+
+# Keep the base image's key packages: pip may not replace them while installing the rest.
+RUN python3 -c "import importlib.metadata as m; print('\n'.join(f'{n}=={m.version(n)}' for n in ('torch','torchvision','torchaudio','triton','apex','flash_attn','transformer_engine') if any(d.metadata['Name'].lower().replace('-','_')==n for d in m.distributions())))" > /etc/pip-constraints.txt
+ENV PIP_CONSTRAINT=/etc/pip-constraints.txt
+
+# ---- vLLM at the CUDA baseline commit, with the framework's own patches and the PR #46009 backport
+RUN \
+    pip install setuptools_scm && \
+    mkdir -p /workspace && cd /workspace && \
+    git clone https://github.com/vllm-project/vllm && \
+    cd vllm && git checkout ${VLLM_COMMIT}
+COPY docker/patch/latest/vllm-pull_weights.patch /workspace/vllm/
+COPY docker/patch/latest/vllm.patch /workspace/vllm/
+COPY docker/patch/rocm/vllm/vllm-pr46009-5d09eb2cf310.patch /workspace/vllm/
+# vllm.patch carries a Qwen3-Omni hunk that applies to no vLLM main commit; only vllm/entrypoints/* is used.
+RUN cd /workspace/vllm && \
+    git apply -p1 vllm-pull_weights.patch && \
+    git apply -p1 --include='vllm/entrypoints/*' vllm.patch && \
+    git apply -p1 vllm-pr46009-5d09eb2cf310.patch && \
+    rm vllm-pull_weights.patch vllm.patch vllm-pr46009-5d09eb2cf310.patch
+RUN \
+    cd /workspace/vllm && \
+    pip install -r requirements/rocm.txt && \
+    VLLM_TARGET_DEVICE=rocm MAX_JOBS=${MAX_JOBS:-$(nproc)} python3 setup.py develop --no-deps
+
+# ---- Megatron-LM at the commit both framework Dockerfiles declare, with the ROCm patch pair
+RUN git clone https://github.com/NVIDIA/Megatron-LM.git --recursive /root/Megatron-LM && \
+    cd /root/Megatron-LM && git checkout ${MEGATRON_COMMIT}
+COPY docker/amd_patch/latest/megatron.patch /root/Megatron-LM/
+COPY docker/amd_patch/latest/amd_megatron_fused_kernels_init.patch /root/Megatron-LM/
+RUN cd /root/Megatron-LM && \
+    git apply megatron.patch && \
+    git apply amd_megatron_fused_kernels_init.patch && \
+    if grep -R -n '^<<<<<<< ' .; then echo "Patch failed to apply cleanly." && exit 1; fi && \
+    rm megatron.patch amd_megatron_fused_kernels_init.patch
+RUN \
+    cd /root/Megatron-LM && pip install -e . --no-deps && \
+    pip install --ignore-installed PyJWT && \
+    pip install --no-deps flash-linear-attention==0.4.2 && \
+    pip install megatron-energon --no-deps && \
+    pip install multi-storage-client --no-deps
+
+# ---- torch_memory_saver with the ROCm VMM fixes (PR #112)
+RUN \
+    git clone https://github.com/fzyzcjy/torch_memory_saver.git /workspace/torch_memory_saver && \
+    cd /workspace/torch_memory_saver && git checkout ${TMS_COMMIT} && \
+    HIPCC_COMPILE_FLAGS_APPEND="--offload-arch=${GPU_ARCH} -D__HIP_PLATFORM_AMD__" \
+    CFLAGS=-D__HIP_PLATFORM_AMD__ CXXFLAGS=-D__HIP_PLATFORM_AMD__ \
+    pip install --no-cache-dir --no-deps .
+
+# ---- vime from the branch checkout
+COPY requirements.txt /tmp/vime-requirements.txt
+RUN \
+    pip install -r /tmp/vime-requirements.txt && \
+    pip install "numpy==1.26.4" "scipy==1.17.1" "ml_dtypes<0.6" "contourpy<1.4" "pyarrow<24"
+
+COPY . /root/vime
+RUN \
+    cd /root/vime && pip install -e . --no-deps
+
+# ---- amdsmi: vLLM picks UnspecifiedPlatform unless `import amdsmi` works; the bindings sit inside the ROCm SDK wheel, off sys.path.
+RUN ln -sfn /opt/venv/lib/python3.12/site-packages/_rocm_sdk_core/share/amd_smi/amdsmi /opt/venv/lib/python3.12/site-packages/amdsmi
+
+# ---- one copy of the HIP/HSA runtime: torch (and triton) load _rocm_sdk_core, torch_memory_saver's hook links _rocm_sdk_devel,
+# and triton refuses to run when two different files are loaded as libamdhip64 (colocate mode crashes in torch.compile).
+# The two copies are byte-identical, so hard-link the core copy to the devel copy.
+RUN cd /opt/venv/lib/python3.12/site-packages && \
+    for f in libamdhip64.so.7 libhsa-runtime64.so.1 libhiprtc.so.7 libhiprtc-builtins.so.7 libhsa_hotswap_rocjitsu.so libhsa-amd-aqlprofile64.so.1 libhipfile.so.0; do \
+      cmp _rocm_sdk_core/lib/$f _rocm_sdk_devel/lib/$f && ln -fL _rocm_sdk_devel/lib/$f _rocm_sdk_core/lib/$f || exit 1; \
+    done
+
+ENV CUDA_DEVICE_MAX_CONNECTIONS=1
+ENV PYTHONPATH=/root/vime:/root/Megatron-LM
+
+WORKDIR /root/vime
